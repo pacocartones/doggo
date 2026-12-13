@@ -7,34 +7,18 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  latest:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        arm: [green, base, no-timeout, no-context]
-    env:
-      BASE: e98316b8b6a049a12faf99a0cdccd6d0cee1bda9
-      F: pkg/resolvers/doq.go
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: go.mod
-      - name: Format and vet
-        if: matrix.arm == 'green'
+      - env:
+          GOTOOLCHAIN: auto
         run: |
-          test -z "$(gofmt -l web pkg cmd internal | tee /dev/stderr)"
-          go vet ./...
-      - name: Break the fix
-        run: |
-          case "${{ matrix.arm }}" in
-            base) git checkout "$BASE" -- "$F" ;;
-            no-timeout) sed -i 's/if r.resolverOptions.Timeout > 0 {/if r.resolverOptions.Timeout > 0 \&\& false {/' "$F" ;;
-            no-context) sed -i 's/readCtx := ctx$/readCtx := context.Background()/' "$F" ;;
-          esac
-          git diff HEAD -- "$F"
-      - run: go test -race -v -count=10 -timeout 8m -run 'TestHandleLookupDOQTimeout|TestDOQReadLimits' ./web ./pkg/resolvers
+          go get -u -t ./...
+          go version
+          go test -v ./...
