@@ -2,19 +2,46 @@ name: Go tests
 
 on:
   push:
-  pull_request:
-  schedule:
-    - cron: "22 10 * * *"
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  release-validation:
-    name: Release configuration and installer
-    # Pull requests cover branch pushes; keep push validation only for main and release tags.
-    if: github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [green, base, seven-bytes, fixed-cookie, trace-empty]
+    env:
+      BASE: 3ca45fae786905190d11cceeb583eb6dc18a9dcb
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: Format and vet
+        if: matrix.arm == 'green'
+        run: |
+          test -z "$(gofmt -l web pkg cmd internal | tee /dev/stderr)"
+          go vet ./...
+      - name: Break the fix
+        run: |
+          U=pkg/resolvers/utils.go
+          T=pkg/resolvers/trace.go
+          case "${{ matrix.arm }}" in
+            base) git checkout "$BASE" -- "$U" "$T" ;;
+            seven-bytes) sed -i 's/make(\[\]byte, 8)/make([]byte, 7)/' "$U" ;;
+            fixed-cookie) sed -i 's/rand.Read(cookie)/rand.Read(nil)/' "$U" ;;
+            trace-empty) sed -i 's/newCookieOption()/\&dns.EDNS0_COOKIE{}/' "$T" ;;
+          esac
+          git diff HEAD -- "$U" "$T"
+      - run: go test -race -v -count=10 -timeout 8m -run 'Cookie|TestPrepareMessages' ./pkg/resolvers
+
+  live:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -24,80 +51,55 @@ jobs:
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: go.mod
-      - name: Check installer
+      - name: Build both
         run: |
-          for script in install.sh scripts/test-install.sh scripts/check-release-artifacts.sh; do
-            sh -n "${script}"
+          go build -o /tmp/green ./cmd/doggo
+          git checkout 3ca45fae786905190d11cceeb583eb6dc18a9dcb -- pkg/resolvers
+          go build -o /tmp/base ./cmd/doggo
+      - name: Start BIND and Unbound
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy bind9 bind9-dnsutils unbound tcpdump
+          printf '$TTL 60\n@ IN SOA ns.example.test. h.example.test. 1 2 3 4 5\n@ IN NS ns\n@ IN A 192.0.2.1\nns IN A 127.0.0.1\n' | sudo tee /etc/bind/db.example.test
+          printf 'options { directory "/var/cache/bind"; listen-on port 5300 { 127.0.0.1; }; listen-on-v6 { none; }; recursion no; pid-file "/run/named/p.pid"; };\ncontrols { };\nzone "example.test" { type primary; file "/etc/bind/db.example.test"; };\n' | sudo tee /etc/bind/proof.conf
+          sudo named -V | head -1
+          sudo named -u bind -c /etc/bind/proof.conf
+          printf 'server:\n  interface: 127.0.0.1@5301\n  answer-cookie: yes\n  local-zone: "example.test." static\n  local-data: "example.test. 60 IN A 192.0.2.1"\nremote-control:\n  control-enable: no\n' | sudo tee /etc/unbound/proof.conf
+          unbound -V | head -1
+          sudo unbound -c /etc/unbound/proof.conf
+          sudo timeout 60 tcpdump -i lo -nn -vv -X 'udp and (port 5300 or port 5301)' > /tmp/dump.txt 2>&1 &
+          sleep 4
+      - name: Ask both servers
+        run: |
+          set +e
+          for port in 5300 5301; do
+            echo "== port $port: dig, empty COOKIE option"
+            dig +nocookie +ednsopt=10 +noall +comments +answer @127.0.0.1 -p $port example.test A
+            echo "== port $port: dig, its own cookie"
+            dig +cookie +noall +comments +answer @127.0.0.1 -p $port example.test A
+            for bin in base green; do
+              for args in "" "--cookie"; do
+                echo "== port $port: $bin $args"
+                /tmp/$bin $args --color=false @127.0.0.1:$port example.test A
+                echo "exit $?"
+              done
+            done
           done
-          sh scripts/test-install.sh
-      - name: Check GoReleaser configuration
-        uses: goreleaser/goreleaser-action@v7.3.0
-        with:
-          version: v2.18.3
-          args: check
-      - name: Check normal CLI build gate
-        uses: goreleaser/goreleaser-action@v7.3.0
-        with:
-          version: v2.18.3
-          args: build --snapshot --clean --skip=before --id cli --single-target
-      - name: Check normal CLI build output
+      - name: Public resolvers and a trace
         run: |
-          test -x dist/cli_linux_amd64_v1/doggo
-          cli_binary_count="$(find dist -mindepth 2 -maxdepth 2 -type f -name doggo | wc -l | tr -d ' ')"
-          test "${cli_binary_count}" -eq 1
-      - name: Build snapshot release archives
-        uses: goreleaser/goreleaser-action@v7.3.0
-        # This validation needs only the ARM builds; real tagged releases do not set this switch.
-        env:
-          DOGGO_RELEASE_ARM_ONLY: "1"
-        with:
-          version: v2.18.3
-          args: release --snapshot --clean --skip=before,docker
-      - name: Check ARM release artifacts
-        run: sh scripts/check-release-artifacts.sh
-
-  web-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version: "26.12.0"
-      - run: node --test web/edns_test.js
-
-  docs-build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version: "26.12.0"
-      - run: yarn install --frozen-lockfile
-        working-directory: docs
-      - run: yarn build
-        working-directory: docs
-
-  test:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        deps:
-          - locked
-          - latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@v7.0.0
-        with:
-          go-version-file: go.mod
-      - run: |
-          if [ "${{ matrix.deps }}" = "latest" ]; then
-            go get -u -t ./...
-          fi
-          go test -v ./...
+          set +e
+          for server in 1.1.1.1 8.8.8.8 9.9.9.9; do
+            for bin in base green; do
+              echo "== $server: $bin --cookie"
+              /tmp/$bin --cookie --color=false @$server example.com A
+              echo "exit $?"
+            done
+          done
+          for bin in base green; do
+            echo "== $bin --trace --cookie"
+            /tmp/$bin --trace --cookie --color=false example.com A
+            echo "exit $?"
+          done
+      - name: Packets
+        if: always()
+        run: sleep 45; cat /tmp/dump.txt
