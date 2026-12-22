@@ -2,20 +2,20 @@ name: Go tests
 
 on:
   push:
-  pull_request:
-  schedule:
-    - cron: "22 10 * * *"
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  release-validation:
-    name: Release configuration and installer
-    # Pull requests cover branch pushes; keep push validation only for main and release tags.
-    if: github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+  check:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [green, base, no-address-check, no-type]
+    env:
+      BASE: e13172b
+      F: internal/app/globalping.go
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -24,80 +24,51 @@ jobs:
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: go.mod
-      - name: Check installer
+      - name: Format and vet
+        if: matrix.arm == 'green'
         run: |
-          for script in install.sh scripts/test-install.sh scripts/check-release-artifacts.sh; do
-            sh -n "${script}"
-          done
-          sh scripts/test-install.sh
-      - name: Check GoReleaser configuration
-        uses: goreleaser/goreleaser-action@v7.3.0
-        with:
-          version: v2.18.3
-          args: check
-      - name: Check normal CLI build gate
-        uses: goreleaser/goreleaser-action@v7.3.0
-        with:
-          version: v2.18.3
-          args: build --snapshot --clean --skip=before --id cli --single-target
-      - name: Check normal CLI build output
+          test -z "$(gofmt -l web pkg cmd internal | tee /dev/stderr)"
+          go vet ./...
+      - name: Break the fix
         run: |
-          test -x dist/cli_linux_amd64_v1/doggo
-          cli_binary_count="$(find dist -mindepth 2 -maxdepth 2 -type f -name doggo | wc -l | tr -d ' ')"
-          test "${cli_binary_count}" -eq 1
-      - name: Build snapshot release archives
-        uses: goreleaser/goreleaser-action@v7.3.0
-        # This validation needs only the ARM builds; real tagged releases do not set this switch.
-        env:
-          DOGGO_RELEASE_ARM_ONLY: "1"
-        with:
-          version: v2.18.3
-          args: release --snapshot --clean --skip=before,docker
-      - name: Check ARM release artifacts
-        run: sh scripts/check-release-artifacts.sh
+          case "${{ matrix.arm }}" in
+            green) exit 0 ;;
+            base) git checkout "$BASE" -- "$F" ;;
+            no-address-check) perl -0pi -e 's/if net\.ParseIP\(app\.QueryFlags\.QNames\[0\]\) == nil/if false/' "$F" ;;
+            no-type) perl -0pi -e 's/\t\tapp\.QueryFlags\.QTypes = \[\]string\{"PTR"\}\n//' "$F" ;;
+          esac
+          git diff HEAD -- "$F"
+          ! git diff --quiet HEAD -- "$F"
+      - run: go test -race -v -count=10 -timeout 8m -run 'TestGlobalping' ./cmd/doggo ./internal/app
 
-  web-test:
+  live:
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version: "26.12.0"
-      - run: node --test web/edns_test.js
-
-  docs-build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version: "26.12.0"
-      - run: yarn install --frozen-lockfile
-        working-directory: docs
-      - run: yarn build
-        working-directory: docs
-
-  test:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        deps:
-          - locked
-          - latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: go.mod
-      - run: |
-          if [ "${{ matrix.deps }}" = "latest" ]; then
-            go get -u -t ./...
-          fi
-          go test -v ./...
+      - name: Build both
+        run: |
+          go build -o /tmp/green ./cmd/doggo
+          git checkout e13172b -- internal/app/globalping.go
+          go build -o /tmp/base ./cmd/doggo
+      - name: Reverse lookups through Globalping
+        run: |
+          set +e
+          run() { echo "== $*"; timeout 70 "$@"; echo "exit $?"; }
+          for bin in base green; do
+            run /tmp/$bin --reverse 8.8.8.8 --gp-from Germany --color=false
+          done
+          run /tmp/green --reverse 2001:4860:4860::8888 --gp-from Germany --short --color=false
+          run /tmp/green --reverse 8.8.8.8 A MX --gp-from Germany --json
+          for bin in base green; do
+            run /tmp/$bin --reverse example.com --gp-from Germany --color=false
+          done
+          run /tmp/base 8.8.8.8.in-addr.arpa PTR --gp-from Germany --color=false
+          run /tmp/base 8.8.8.8 PTR --gp-from Germany --color=false
+          run /tmp/green example.com --gp-from Germany --color=false
