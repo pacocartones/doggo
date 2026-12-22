@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 	"github.com/mr-karan/doggo/pkg/models"
@@ -426,4 +427,74 @@ func TestClosestZoneConvertsIDNA(t *testing.T) {
 			t.Fatalf("closestZone = %q, want an error", got)
 		}
 	})
+}
+
+func TestClosestZoneStopsOnFailedQuery(t *testing.T) {
+	const dropped = -1
+
+	for _, test := range []struct {
+		name    string
+		rcode   int // answer to the SOA query for sub.example.
+		wantErr string
+	}{
+		{"timeout", dropped, "timeout"},
+		{"SERVFAIL", dns.RcodeServerFailure, "SERVFAIL"},
+		{"REFUSED", dns.RcodeRefused, "REFUSED"},
+		{"NXDOMAIN without SOA", dns.RcodeNameError, ""},
+		{"NOERROR without SOA", dns.RcodeSuccess, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("ListenPacket: %v", err)
+			}
+			ready := make(chan struct{})
+			server := &dns.Server{
+				PacketConn:        conn,
+				NotifyStartedFunc: func() { close(ready) },
+				Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+					response := new(dns.Msg)
+					response.SetReply(req)
+					if req.Question[0].Name == "example." {
+						response.Answer = []dns.RR{&dns.SOA{
+							Hdr:  dns.RR_Header{Name: "example.", Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 60},
+							Ns:   "ns.example.",
+							Mbox: "hostmaster.example.",
+						}}
+					} else if test.rcode == dropped {
+						return
+					} else {
+						response.Rcode = test.rcode
+					}
+					_ = w.WriteMsg(response)
+				}),
+			}
+			stopped := make(chan struct{})
+			go func() {
+				defer close(stopped)
+				_ = server.ActivateAndServe()
+			}()
+			<-ready
+			t.Cleanup(func() {
+				_ = server.Shutdown()
+				<-stopped
+			})
+
+			app := newTestApp()
+			client := &dns.Client{Timeout: 500 * time.Millisecond}
+			zone, err := app.closestZone(client, conn.LocalAddr().String(), "sub.example.")
+			if test.wantErr == "" {
+				if err != nil || zone != "example." {
+					t.Fatalf("closestZone = %q, %v, want the parent zone \"example.\"", zone, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("closestZone moved up to %q after a failed query, want an error", zone)
+			}
+			if !strings.Contains(err.Error(), "sub.example") || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("closestZone error = %q, want it to name sub.example and %s", err, test.wantErr)
+			}
+		})
+	}
 }
