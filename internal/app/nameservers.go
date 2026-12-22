@@ -705,7 +705,9 @@ func (app *App) loadAuthoritativeNameserver(domain string) error {
 }
 
 // closestZone walks up the domain hierarchy issuing SOA queries until it finds
-// the closest enclosing zone, returning that zone's apex as an FQDN.
+// the closest enclosing zone, returning that zone's apex as an FQDN. A failed
+// query says nothing about where the zone starts, so it is an error and not a
+// reason to try the parent.
 func (app *App) closestZone(c *dns.Client, resolver, candidate string) (string, error) {
 	domain := candidate
 	// Query the punycode form of an IDN, as PrepareQuestions does.
@@ -719,13 +721,17 @@ func (app *App) closestZone(c *dns.Client, resolver, candidate string) (string, 
 		m.RecursionDesired = true
 
 		r, _, err := c.Exchange(m, resolver)
-		if err == nil {
-			if soa := firstSOA(r); soa != nil {
-				// The SOA owner name is the zone apex regardless of the label
-				// we queried: a recursive resolver returns the enclosing zone's
-				// SOA in the authority section for sub-zone names.
-				return soa.Hdr.Name, nil
-			}
+		if err != nil {
+			return "", fmt.Errorf("failed to query SOA record for %q: %w", strings.TrimSuffix(candidate, "."), err)
+		}
+		if soa := firstSOA(r); soa != nil {
+			// The SOA owner name is the zone apex regardless of the label
+			// we queried: a recursive resolver returns the enclosing zone's
+			// SOA in the authority section for sub-zone names.
+			return soa.Hdr.Name, nil
+		}
+		if r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError {
+			return "", fmt.Errorf("failed to query SOA record for %q: %s", strings.TrimSuffix(candidate, "."), dns.RcodeToString[r.Rcode])
 		}
 
 		// No SOA found — walk up to the parent zone.
