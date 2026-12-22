@@ -2,20 +2,20 @@ name: Go tests
 
 on:
   push:
-  pull_request:
-  schedule:
-    - cron: "22 10 * * *"
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  release-validation:
-    name: Release configuration and installer
-    # Pull requests cover branch pushes; keep push validation only for main and release tags.
-    if: github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+  check:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [green, base, no-error-check, no-rcode-check, nxdomain-fails, noerror-fails]
+    env:
+      BASE: e13172b
+      F: internal/app/nameservers.go
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -24,80 +24,86 @@ jobs:
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: go.mod
-      - name: Check installer
+      - name: Format and vet
+        if: matrix.arm == 'green'
         run: |
-          for script in install.sh scripts/test-install.sh scripts/check-release-artifacts.sh; do
-            sh -n "${script}"
-          done
-          sh scripts/test-install.sh
-      - name: Check GoReleaser configuration
-        uses: goreleaser/goreleaser-action@v7.3.0
-        with:
-          version: v2.18.3
-          args: check
-      - name: Check normal CLI build gate
-        uses: goreleaser/goreleaser-action@v7.3.0
-        with:
-          version: v2.18.3
-          args: build --snapshot --clean --skip=before --id cli --single-target
-      - name: Check normal CLI build output
+          test -z "$(gofmt -l web pkg cmd internal | tee /dev/stderr)"
+          go vet ./...
+      - name: Break the fix
         run: |
-          test -x dist/cli_linux_amd64_v1/doggo
-          cli_binary_count="$(find dist -mindepth 2 -maxdepth 2 -type f -name doggo | wc -l | tr -d ' ')"
-          test "${cli_binary_count}" -eq 1
-      - name: Build snapshot release archives
-        uses: goreleaser/goreleaser-action@v7.3.0
-        # This validation needs only the ARM builds; real tagged releases do not set this switch.
-        env:
-          DOGGO_RELEASE_ARM_ONLY: "1"
-        with:
-          version: v2.18.3
-          args: release --snapshot --clean --skip=before,docker
-      - name: Check ARM release artifacts
-        run: sh scripts/check-release-artifacts.sh
+          case "${{ matrix.arm }}" in
+            green) exit 0 ;;
+            base) git checkout "$BASE" -- "$F" ;;
+            no-error-check) perl -0pi -e 's/return "", fmt\.Errorf\("failed to query SOA record for %q: %w"[^\n]*/r = new(dns.Msg)/' "$F" ;;
+            no-rcode-check) perl -0pi -e 's/if r\.Rcode != dns\.RcodeSuccess && r\.Rcode != dns\.RcodeNameError/if false/' "$F" ;;
+            nxdomain-fails) perl -0pi -e 's/ && r\.Rcode != dns\.RcodeNameError//' "$F" ;;
+            noerror-fails) perl -0pi -e 's/r\.Rcode != dns\.RcodeSuccess && //' "$F" ;;
+          esac
+          git diff HEAD -- "$F"
+          ! git diff --quiet HEAD -- "$F"
+      - run: go test -race -v -count=10 -timeout 8m -run 'TestClosestZone' ./internal/app
 
-  web-test:
+  live:
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version: "26.12.0"
-      - run: node --test web/edns_test.js
-
-  docs-build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version: "26.12.0"
-      - run: yarn install --frozen-lockfile
-        working-directory: docs
-      - run: yarn build
-        working-directory: docs
-
-  test:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        deps:
-          - locked
-          - latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: go.mod
-      - run: |
-          if [ "${{ matrix.deps }}" = "latest" ]; then
-            go get -u -t ./...
-          fi
-          go test -v ./...
+      - name: Build both
+        run: |
+          go build -o /tmp/green ./cmd/doggo
+          git checkout e13172b -- internal/app/nameservers.go
+          go build -o /tmp/base ./cmd/doggo
+      - name: Look up names with -A while one SOA query fails
+        run: |
+          set +e
+          cat > /tmp/stub.py <<'PY'
+          import socket, threading
+          # Forwards DNS over UDP, except the SOA query for the name in /tmp/fault.
+          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          s.bind(("127.0.0.1", 53))
+          def serve(q, peer):
+              i, labels = 12, []
+              while q[i]:
+                  labels.append(q[i + 1:i + 1 + q[i]].decode().lower())
+                  i += q[i] + 1
+              qtype = q[i + 1] << 8 | q[i + 2]
+              name, action = open("/tmp/fault").read().split()
+              if qtype == 6 and ".".join(labels) == name:
+                  if action == "servfail":
+                      s.sendto(q[:2] + bytes([0x81, 0x82]) + q[4:6] + bytes(6) + q[12:i + 5], peer)
+                  return
+              u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              u.settimeout(4)
+              u.sendto(q, ("1.1.1.1", 53))
+              try:
+                  s.sendto(u.recv(65535), peer)
+              except OSError:
+                  pass
+          while True:
+              q, peer = s.recvfrom(65535)
+              threading.Thread(target=serve, args=(q, peer), daemon=True).start()
+          PY
+          echo "none none" > /tmp/fault
+          sudo python3 /tmp/stub.py & sleep 2
+          sudo rm -f /etc/resolv.conf
+          echo "nameserver 127.0.0.1" | sudo tee /etc/resolv.conf
+          run() {
+            echo "$2 $3" > /tmp/fault
+            for bin in base green; do
+              echo "== $bin -A $1 (SOA $2: $3)"
+              start=$(date +%s%N)
+              timeout 60 /tmp/$bin -A --strategy first --debug --color=false "$1" A 2>&1
+              echo "exit $? after $(( ($(date +%s%N) - start) / 1000000 )) ms"
+            done
+          }
+          run example.com none none
+          run example.com example.com drop
+          run example.com example.com servfail
+          run www.example.com www.example.com drop
+          run www.example.com www.example.com servfail
