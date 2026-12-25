@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -280,10 +279,6 @@ func loadConfig() (*config, error) {
 	}
 
 	cfg.showVersion = k.Bool("version")
-	if cfg.showVersion {
-		// Print the version even when a check below would refuse a value.
-		return cfg, nil
-	}
 	cfg.debug = k.Bool("debug")
 	cfg.reverseLookup = k.Bool("reverse")
 	cfg.trace = k.Bool("trace")
@@ -299,22 +294,6 @@ func loadConfig() (*config, error) {
 	case "", "all", "random", "first", "internal":
 	default:
 		return nil, fmt.Errorf("invalid strategy %q: must be one of all, random, first, internal", s)
-	}
-
-	// k.Bool reads a value it cannot parse as false, so check every boolean
-	// here. An empty value is left as false.
-	var boolErr error
-	cfg.flagSet.VisitAll(func(f *flag.Flag) {
-		s := k.String(f.Name)
-		if f.Value.Type() != "bool" || s == "" {
-			return
-		}
-		if _, err := strconv.ParseBool(s); err != nil {
-			boolErr = fmt.Errorf("invalid %s %q: must be true or false", f.Name, s)
-		}
-	})
-	if boolErr != nil {
-		return nil, boolErr
 	}
 
 	bufsize := k.Int("bufsize")
