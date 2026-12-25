@@ -726,15 +726,6 @@ func (app *App) closestZone(c *dns.Client, resolver, candidate string) (string, 
 				// SOA in the authority section for sub-zone names.
 				return soa.Hdr.Name, nil
 			}
-			// Only a complete NOERROR or NXDOMAIN answer without an SOA means
-			// that candidate is not a zone apex.
-			if r.Truncated || (r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError) {
-				err = fmt.Errorf("unusable answer: rcode %s, truncated %t", dns.RcodeToString[r.Rcode], r.Truncated)
-			}
-		}
-		if err != nil {
-			app.Logger.Debug("SOA query failed", "name", candidate, "resolver", resolver, "error", err)
-			return "", fmt.Errorf("failed to query SOA records for %q", strings.TrimSuffix(candidate, "."))
 		}
 
 		// No SOA found — walk up to the parent zone.
@@ -755,8 +746,7 @@ func (app *App) zoneNameservers(c *dns.Client, resolver, zone string) ([]string,
 
 	r, _, err := c.Exchange(m, resolver)
 	if err != nil {
-		app.Logger.Debug("NS query failed", "zone", zone, "resolver", resolver, "error", err)
-		return nil, fmt.Errorf("failed to query NS records for zone %q", strings.TrimSuffix(zone, "."))
+		return nil, fmt.Errorf("failed to query NS records for zone %q: %w", strings.TrimSuffix(zone, "."), err)
 	}
 
 	var names []string
