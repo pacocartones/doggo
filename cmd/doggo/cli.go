@@ -306,7 +306,7 @@ func loadConfig() (*config, error) {
 	var boolErr error
 	cfg.flagSet.VisitAll(func(f *flag.Flag) {
 		s := k.String(f.Name)
-		if f.Value.Type() != "bool" || s == "" {
+		if s == "" {
 			return
 		}
 		if _, err := strconv.ParseBool(s); err != nil {
