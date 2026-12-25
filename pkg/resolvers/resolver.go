@@ -139,15 +139,7 @@ type ExtendedError struct {
 // LoadResolvers loads differently configured
 // resolvers based on a list of nameserver.
 func LoadResolvers(opts Options) ([]Resolver, error) {
-	return LoadResolversContext(context.Background(), opts)
-}
-
-// LoadResolversContext is LoadResolvers with a deadline, taken from ctx, for
-// the network requests of loading: the fetch of a DNSCrypt certificate.
-func LoadResolversContext(ctx context.Context, opts Options) ([]Resolver, error) {
-	return loadResolvers(opts, func(ns models.Nameserver, opts Options) (Resolver, error) {
-		return newResolver(ctx, ns, opts)
-	})
+	return loadResolvers(opts, newResolver)
 }
 
 type resolverFactory func(models.Nameserver, Options) (Resolver, error)
@@ -184,7 +176,7 @@ func loadResolvers(opts Options, factory resolverFactory) ([]Resolver, error) {
 	return rslvrs, nil
 }
 
-func newResolver(ctx context.Context, ns models.Nameserver, opts Options) (Resolver, error) {
+func newResolver(ns models.Nameserver, opts Options) (Resolver, error) {
 	switch ns.Type {
 	case models.DOHResolver:
 		opts.Logger.Debug("initiating DOH resolver")
@@ -200,7 +192,7 @@ func newResolver(ctx context.Context, ns models.Nameserver, opts Options) (Resol
 		return NewClassicResolver(ns.Address, ClassicResolverOpts{}, opts)
 	case models.DNSCryptResolver:
 		opts.Logger.Debug("initiating DNSCrypt resolver")
-		return newDNSCryptResolver(ctx, ns.Address, opts)
+		return NewDNSCryptResolver(ns.Address, opts)
 	case models.DOQResolver:
 		opts.Logger.Debug("initiating DOQ resolver")
 		return NewDOQResolver(ns.Address, opts)

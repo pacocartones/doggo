@@ -83,11 +83,8 @@ func handleLookup(w http.ResponseWriter, r *http.Request) {
 
 	app.Logger.Debug("Loaded nameservers", "nameservers", app.Nameservers)
 
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-
 	// Load Resolvers.
-	rslvrs, err := resolvers.LoadResolversContext(ctx, resolvers.Options{
+	rslvrs, err := resolvers.LoadResolvers(resolvers.Options{
 		Nameservers:        app.Nameservers,
 		UseIPv4:            app.QueryFlags.UseIPv4,
 		UseIPv6:            app.QueryFlags.UseIPv6,
@@ -127,6 +124,8 @@ func handleLookup(w http.ResponseWriter, r *http.Request) {
 		Bufsize: app.QueryFlags.Bufsize,
 	}
 
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
 	defer func() {
 		if err := resolvers.CloseResolvers(app.Resolvers); err != nil {
 			app.Logger.Debug("error closing resolvers", "error", err)

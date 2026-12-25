@@ -1,7 +1,6 @@
 package resolvers
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"net"
@@ -21,22 +20,12 @@ type DNSCryptResolver struct {
 
 // NewDNSCryptResolver accepts a list of nameservers and configures a DNS resolver.
 func NewDNSCryptResolver(server string, resolverOpts Options) (Resolver, error) {
-	return newDNSCryptResolver(context.Background(), server, resolverOpts)
-}
-
-func newDNSCryptResolver(ctx context.Context, server string, resolverOpts Options) (Resolver, error) {
 	if resolverOpts.SourceAddr != "" {
 		return nil, fmt.Errorf("binding to a source address (--source) is not supported for DNSCrypt resolvers")
 	}
 
 	client := &dnscrypt.Client{Net: "udp", Timeout: resolverOpts.Timeout, UDPSize: 1232}
-	// Dial fetches the certificate and takes no context, so end its timeout
-	// (2 seconds when unset) at the deadline of ctx.
-	certClient := *client
-	if deadline, ok := ctx.Deadline(); ok {
-		certClient.Timeout = min(cmp.Or(certClient.Timeout, 2*time.Second), time.Until(deadline))
-	}
-	resolverInfo, err := certClient.Dial(server)
+	resolverInfo, err := client.Dial(server)
 	if err != nil {
 		return nil, err
 	}
