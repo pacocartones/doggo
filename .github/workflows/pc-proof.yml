@@ -1,0 +1,40 @@
+# Fork-only proof, never sent upstream. scripts/fork_proof.py --kit go fills the @...@ and pushes this file alone to a new
+# branch of our fork, beside proof_kit.py (its docstring says what each part checks).
+name: pc-proof
+on:
+  push:
+    branches: ["pc/r142-dg-TB1-proof-version2"]
+permissions:
+  contents: read
+env:
+  KIT: go
+  BASE: "e13172b02dbae1ab2619cf413e5e9adaed5cf499"
+  RED: "da64800d98fe31056f808b56ca6e5ce9fbbd0bdc"
+  GREEN: "1788169491adaee914fcff4f0645ff4176cb5619"
+  REVERT: "0b77393e54fcbb100fc37c7c424550b6d7af8146"
+  MUTATION: "30a929e36d06026f1410d2fb437d8eaf6f7aa806"
+  SETUP: "go mod download"
+  RUNNER: "go test -v -count=1"
+  TEST: "./cmd/doggo -run TestInvalidBooleanValuesFail"
+  REASON: "exit = 0, want 1|exit = 1, want 0"
+  REPEAT: "10"
+  SUITE: "go test -v ./cmd/doggo"
+  CASES: ""
+jobs:
+  proof:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["alone", "suite-red", "suite-green"]
+    steps:
+      - uses: actions/checkout@v7
+        with: {path: kit, persist-credentials: false}
+      - uses: actions/checkout@v7
+        with: {path: src, ref: "1788169491adaee914fcff4f0645ff4176cb5619", fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-go@v7
+        with: {go-version: "", go-version-file: src/go.mod, cache-dependency-path: src/go.sum}
+      - run: /usr/bin/python3 -X utf8 "$GITHUB_WORKSPACE/kit/proof_kit.py" "${{ matrix.part }}"
+        working-directory: src
