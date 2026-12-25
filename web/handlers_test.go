@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ameshkov/dnscrypt/v2"
 	"github.com/miekg/dns"
 	"github.com/mr-karan/doggo/internal/app"
 	"github.com/mr-karan/doggo/pkg/resolvers"
@@ -286,6 +287,68 @@ func TestHandleLookupDOQTimeout(t *testing.T) {
 			}
 			if len(response.Data) != 1 || response.Data[0].Status != "NOERROR" || response.Data[0].Nameserver != strings.TrimPrefix(nameserver, "quic://") {
 				t.Fatalf("API response missing DoQ status or nameserver: %s", recorder.Body.String())
+			}
+		})
+	}
+}
+
+func TestHandleLookupDNSCryptDeadline(t *testing.T) {
+	// A DNSCrypt server that never sends its certificate.
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	config, err := dnscrypt.GenerateResolverConfig("2.dnscrypt-cert.example.test", nil)
+	if err != nil {
+		t.Fatalf("GenerateResolverConfig: %v", err)
+	}
+	stamp, err := config.CreateStamp(conn.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("CreateStamp: %v", err)
+	}
+
+	tests := []struct {
+		name     string
+		timeout  any
+		deadline time.Duration
+		// limit is well past the expected end of the lookup.
+		limit time.Duration
+	}{
+		{name: "deadline before timeout", timeout: 3, deadline: 100 * time.Millisecond, limit: 3 * time.Second},
+		// Without a timeout the DNSCrypt library waits for 2 seconds.
+		{name: "deadline without timeout", deadline: 100 * time.Millisecond, limit: 2 * time.Second},
+		{name: "timeout before deadline", timeout: 1, deadline: time.Minute, limit: 4 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := map[string]any{
+				"query":       []string{"example.test."},
+				"type":        []string{"A"},
+				"nameservers": []string{stamp.String()},
+			}
+			if tt.timeout != nil {
+				body["timeout"] = tt.timeout
+			}
+			payload, err := json.Marshal(body)
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), tt.deadline)
+			defer cancel()
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			testApp := app.New(logger, nil, "test")
+			req := httptest.NewRequest(http.MethodPost, "/api/lookup/", bytes.NewReader(payload)).WithContext(ctx)
+			recorder := httptest.NewRecorder()
+			start := time.Now()
+			wrap(testApp, handleLookup).ServeHTTP(recorder, req)
+
+			if elapsed := time.Since(start); elapsed >= tt.limit {
+				t.Errorf("lookup took %v with a deadline of %v", elapsed.Round(100*time.Millisecond), tt.deadline)
+			}
+			if recorder.Code != http.StatusBadRequest {
+				t.Errorf("API status = %d, want 400; body: %s", recorder.Code, recorder.Body.String())
 			}
 		})
 	}
