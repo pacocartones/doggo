@@ -427,3 +427,104 @@ func TestClosestZoneConvertsIDNA(t *testing.T) {
 		}
 	})
 }
+
+// startNameserver runs a DNS server on a free local UDP port and returns its
+// address.
+func startNameserver(t *testing.T, handler dns.HandlerFunc) string {
+	t.Helper()
+
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	ready := make(chan struct{})
+	server := &dns.Server{
+		PacketConn:        conn,
+		NotifyStartedFunc: func() { close(ready) },
+		Handler:           handler,
+	}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		_ = server.ActivateAndServe()
+	}()
+	<-ready
+	t.Cleanup(func() {
+		_ = server.Shutdown()
+		<-stopped
+	})
+	return conn.LocalAddr().String()
+}
+
+func TestClosestZoneFailedSOAQuery(t *testing.T) {
+	soa := func(apex string) []dns.RR {
+		return []dns.RR{&dns.SOA{
+			Hdr:  dns.RR_Header{Name: apex, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 60},
+			Ns:   "ns." + apex,
+			Mbox: "hostmaster." + apex,
+		}}
+	}
+	const failed = `failed to query SOA records for "zone.example"`
+
+	// Each case is the answer for zone.example. The lookup starts one label
+	// below it, at a name without an SOA; the parent, example, has one.
+	tests := []struct {
+		name     string
+		answer   func(*dns.Msg)
+		wantZone string
+		wantErr  string
+	}{
+		{name: "malformed reply", wantErr: failed},
+		{name: "SERVFAIL", answer: func(m *dns.Msg) { m.Rcode = dns.RcodeServerFailure }, wantErr: failed},
+		{name: "REFUSED", answer: func(m *dns.Msg) { m.Rcode = dns.RcodeRefused }, wantErr: failed},
+		{name: "truncated", answer: func(m *dns.Msg) { m.Truncated = true }, wantErr: failed},
+		{name: "truncated with SOA", answer: func(m *dns.Msg) { m.Truncated, m.Answer = true, soa("zone.example.") }, wantZone: "zone.example."},
+		{name: "no SOA", answer: func(m *dns.Msg) {}, wantZone: "example."},
+		{name: "NXDOMAIN without SOA", answer: func(m *dns.Msg) { m.Rcode = dns.RcodeNameError }, wantZone: "example."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			addr := startNameserver(t, func(w dns.ResponseWriter, req *dns.Msg) {
+				response := new(dns.Msg)
+				response.SetReply(req)
+				switch req.Question[0].Name {
+				case "www.zone.example.":
+				case "example.":
+					response.Answer = soa("example.")
+				default:
+					if tt.answer == nil {
+						_, _ = w.Write([]byte("bad"))
+						return
+					}
+					tt.answer(response)
+				}
+				_ = w.WriteMsg(response)
+			})
+
+			app := newTestApp()
+			zone, err := app.closestZone(new(dns.Client), addr, "www.zone.example.")
+			gotErr := ""
+			if err != nil {
+				gotErr = err.Error()
+			}
+			if zone != tt.wantZone || gotErr != tt.wantErr {
+				t.Fatalf("closestZone = %q, error %q; want %q, error %q", zone, gotErr, tt.wantZone, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestZoneNameserversFailedQuery(t *testing.T) {
+	addr := startNameserver(t, func(w dns.ResponseWriter, _ *dns.Msg) {
+		_, _ = w.Write([]byte("bad"))
+	})
+
+	app := newTestApp()
+	names, err := app.zoneNameservers(new(dns.Client), addr, "zone.example.")
+	if err == nil {
+		t.Fatalf("zoneNameservers = %v, want an error", names)
+	}
+	if want := `failed to query NS records for zone "zone.example"`; err.Error() != want {
+		t.Fatalf("error = %q, want %q", err, want)
+	}
+}
