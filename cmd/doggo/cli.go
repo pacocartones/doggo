@@ -280,10 +280,6 @@ func loadConfig() (*config, error) {
 	}
 
 	cfg.showVersion = k.Bool("version")
-	if cfg.showVersion {
-		// Print the version even when a check below would refuse a value.
-		return cfg, nil
-	}
 	cfg.debug = k.Bool("debug")
 	cfg.reverseLookup = k.Bool("reverse")
 	cfg.trace = k.Bool("trace")
