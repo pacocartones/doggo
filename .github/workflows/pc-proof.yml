@@ -1,0 +1,40 @@
+# Fork-only proof, never sent upstream. scripts/fork_proof.py --kit go fills the @...@ and pushes this file alone to a new
+# branch of our fork, beside proof_kit.py (its docstring says what each part checks).
+name: pc-proof
+on:
+  push:
+    branches: ["pc/caza-205-AZ1b-proof"]
+permissions:
+  contents: read
+env:
+  KIT: go
+  BASE: "e13172b02dbae1ab2619cf413e5e9adaed5cf499"
+  RED: "9a555ce5a99beb518bf2a2ad18a812366cef8465"
+  GREEN: "d0e8fe6beed66d463c60b31052f824458c43a34e"
+  REVERT: "9a555ce5a99beb518bf2a2ad18a812366cef8465"
+  MUTATION: ""
+  SETUP: "go mod download"
+  RUNNER: "go test -v -count=1"
+  TEST: "-run 'TestClosestZoneFailedSOAQuery|TestZoneNameserversFailedQuery' ./internal/app"
+  REASON: "failed to query"
+  REPEAT: "10"
+  SUITE: "test -z \"$(gofmt -l cmd internal pkg web)\" && go vet ./... && go test -v ./..."
+  CASES: "cases.sh"
+jobs:
+  proof:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["alone", "suite-red", "suite-green", "cases"]
+    steps:
+      - uses: actions/checkout@v7
+        with: {path: kit, persist-credentials: false}
+      - uses: actions/checkout@v7
+        with: {path: src, ref: "d0e8fe6beed66d463c60b31052f824458c43a34e", fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-go@v7
+        with: {go-version: "", go-version-file: src/go.mod, cache-dependency-path: src/go.sum}
+      - run: /usr/bin/python3 -X utf8 "$GITHUB_WORKSPACE/kit/proof_kit.py" "${{ matrix.part }}"
+        working-directory: src
