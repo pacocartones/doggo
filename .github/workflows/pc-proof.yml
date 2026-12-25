@@ -1,0 +1,40 @@
+# Fork-only proof, never sent upstream. scripts/fork_proof.py --kit go fills the @...@ and pushes this file alone to a new
+# branch of our fork, beside proof_kit.py (its docstring says what each part checks).
+name: pc-proof
+on:
+  push:
+    branches: ["pc/review-182-DW1-host"]
+permissions:
+  contents: read
+env:
+  KIT: go
+  BASE: "e13172b02dbae1ab2619cf413e5e9adaed5cf499"
+  RED: "0a408e729d0a78f0938860eaee1331c3f34993be"
+  GREEN: "0fdafb7de392d940d1ecee88214a60c33fd5596c"
+  REVERT: "0a408e729d0a78f0938860eaee1331c3f34993be"
+  MUTATION: ""
+  SETUP: "go mod download"
+  RUNNER: "go test -v -count=1"
+  TEST: "-run TestHandleLookupDNSCryptDeadline ./web"
+  REASON: "lookup took"
+  REPEAT: "10"
+  SUITE: "test -z \"$(gofmt -l cmd internal pkg web)\" && go vet ./... && go test -v ./..."
+  CASES: "cases.sh"
+jobs:
+  proof:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["alone", "suite-red", "suite-green", "cases"]
+    steps:
+      - uses: actions/checkout@v7
+        with: {path: kit, persist-credentials: false}
+      - uses: actions/checkout@v7
+        with: {path: src, ref: "0fdafb7de392d940d1ecee88214a60c33fd5596c", fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-go@v7
+        with: {go-version: "", go-version-file: src/go.mod, cache-dependency-path: src/go.sum}
+      - run: /usr/bin/python3 -X utf8 "$GITHUB_WORKSPACE/kit/proof_kit.py" "${{ matrix.part }}"
+        working-directory: src
